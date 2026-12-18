@@ -12,19 +12,7 @@ import {
   MODE_LABEL,
 } from "./kit.js";
 import { prettyUpstreamError } from "./alerts.js";
-
-function isModelAvailable(m) {
-  if (!m.enabled) return false;
-  if (m.circuit_breaker?.unavailable) return false;
-  const keys = m.keys || [];
-  return keys.some(
-    (k) =>
-      k.enabled &&
-      !k.cooling_down &&
-      k.minute_used < k.minute_limit &&
-      k.day_used < k.day_limit
-  );
-}
+import { isModelAvailable } from "./derive.js";
 
 export function homeView(status, stats) {
   const models = status?.models || [];
@@ -558,4 +546,196 @@ export function webhookInfoView(info) {
     lines.push(`آخرین خطا: —`);
   }
   return view(lines.join("\n"), kb([btn("🔄 بررسی مجدد", "tl", "wh")], navRow("tl")));
+}
+
+// آداپتورهای مشترک با حالت Rich
+export function managerView({ status, kind = "chat", page = 0 }) {
+  const models = (status?.models || []).map((m) => ({ ...m, order_num: m.order }));
+  return modelsListView(models, kind, page);
+}
+
+export const keyScreen = (keys, status, id, page = 0, from) =>
+  from === "l" ? keysListView(keys, page) : keyDetailView(keys.find((k) => k.id === id), status);
+
+// ---------------------------------------------------------------------------
+// Wizard Step Views (منتقل‌شده از wizard.js)
+// ---------------------------------------------------------------------------
+
+export function modelWizardKindView(warn) {
+  const text = [
+    `➕ <b>افزودن مدل — قدم ۱ از ۵</b>`,
+    warn ? `\n⚠️ <b>${esc(warn)}</b>\n` : ``,
+    `نوع مدل را انتخاب کن:`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const markup = kb(
+    [btn("💬 چت (Text & Vision)", "w", "k", "chat")],
+    [btn("🔊 TTS (متن به گفتار)", "w", "k", "tts")],
+    [btn("🧮 Embedding (امبدینگ)", "w", "k", "embedding")],
+    [btn("✖️ انصراف", "x")]
+  );
+  return view(text, markup);
+}
+
+export function modelWizardProviderView(kind, warn) {
+  const text = [
+    `➕ <b>افزودن مدل — قدم ۲ از ۵</b>`,
+    `نوع: <b>${esc(kind)}</b>`,
+    warn ? `\n⚠️ <b>${esc(warn)}</b>` : ``,
+    `ارائه‌دهنده (Provider) را انتخاب کن:`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const markup = kb(
+    [btn("Google AI Studio", "w", "p", "google"), btn("OpenRouter", "w", "p", "openrouter")],
+    [btn("✖️ انصراف", "x")]
+  );
+  return view(text, markup);
+}
+
+export function modelWizardNameView(kind, provider, warn) {
+  const example =
+    provider === "openrouter"
+      ? "meta-llama/llama-3.3-70b-instruct:free"
+      : kind === "tts"
+      ? "gemini-2.5-flash-preview-tts"
+      : kind === "embedding"
+      ? "gemini-embedding-2"
+      : "gemini-3.6-flash";
+
+  const text = [
+    `➕ <b>افزودن مدل — قدم ۳ از ۵</b>`,
+    `نوع: <b>${esc(kind)}</b> · Provider: <b>${esc(provider)}</b>`,
+    warn ? `\n⚠️ <b>${esc(warn)}</b>` : ``,
+    ``,
+    `نام دقیق مدل را ارسال کن:`,
+    `مثال: <code>${example}</code>`,
+  ]
+    .filter((l, idx) => l !== "" || idx === 3 || !warn)
+    .join("\n");
+  return view(text, kb([btn("✖️ انصراف", "x")]));
+}
+
+export function modelWizardLimitsView(d, warn) {
+  const text = [
+    `➕ <b>افزودن مدل — قدم ۴ از ۵</b>`,
+    `مدل: <code>${esc(d.name)}</code>`,
+    warn ? `\n⚠️ <b>${esc(warn)}</b>` : ``,
+    ``,
+    `حد مجاز (rpm rpd) را انتخاب کن یا متنی بفرست (مثلاً <code>5 20</code>):`,
+  ]
+    .filter((l, idx) => l !== "" || idx === 3 || !warn)
+    .join("\n");
+
+  const markup = kb(
+    [btn("5 rpm · 20 rpd", "w", "l", "5", "20")],
+    [btn("10 rpm · 100 rpd", "w", "l", "10", "100")],
+    [btn("20 rpm · 200 rpd", "w", "l", "20", "200")],
+    [btn("✖️ انصراف", "x")]
+  );
+  return view(text, markup);
+}
+
+export function modelWizardThinkingView(d, warn) {
+  const text = [
+    `➕ <b>افزودن مدل — قدم ۵ از ۵</b>`,
+    `مدل: <code>${esc(d.name)}</code> · rpm: ${d.rpm} · rpd: ${d.rpd}`,
+    warn ? `\n⚠️ <b>${esc(warn)}</b>` : ``,
+    ``,
+    `سطوح پشتیبانی‌شده‌ی Thinking را انتخاب کن:`,
+  ]
+    .filter((l, idx) => l !== "" || idx === 3 || !warn)
+    .join("\n");
+
+  const markup = kb(
+    [btn("minimal → high (پیش‌فرض high)", "w", "th", "std_high")],
+    [btn("minimal → high (پیش‌فرض medium)", "w", "th", "std_med")],
+    [btn("بدون Thinking", "w", "th", "none")],
+    [btn("✖️ انصراف", "x")]
+  );
+  return view(text, markup);
+}
+
+export function modelWizardConfirmView(d, warn) {
+  const levels = d.levels || [];
+  const text = [
+    `➕ <b>تأیید نهایی افزودن مدل</b>`,
+    `━━━━━━━━━━━━━━`,
+    warn ? `⚠️ <b>${esc(warn)}</b>` : null,
+    `نام: <code>${esc(d.name)}</code>`,
+    `نوع: <b>${esc(d.kind)}</b> · Provider: <b>${esc(d.provider)}</b>`,
+    `حدود: <b>rpm ${d.rpm}</b> · <b>rpd ${d.rpd}</b>`,
+    `Thinking: ${levels.length ? esc(levels.join(", ")) : "(ندارد)"} — پیش‌فرض: <code>${esc(d.defaultThinking || "-")}</code>`,
+    ``,
+    `آیا ذخیره شود؟`,
+  ]
+    .filter((l) => l !== null)
+    .join("\n");
+
+  const markup = kb(
+    [btn("✅ ثبت نهایی", "w", "c")],
+    [btn("✖️ انصراف", "x")]
+  );
+  return view(text, markup);
+}
+
+export function keyWizardStartView(warn) {
+  const text = [
+    `🔑 <b>افزودن کلید جدید</b>`,
+    warn ? `\n⚠️ <b>${esc(warn)}</b>\n` : null,
+    `کلید(ها) را بفرست — هر خط یک کلید.`,
+    `Provider بر اساس پیشوند (AIza / AQ. → Google، sk-or- → OpenRouter) خودکار تشخیص داده می‌شود.`,
+  ]
+    .filter((l) => l !== null)
+    .join("\n");
+  return view(text, kb([btn("✖️ انصراف", "x")]));
+}
+
+export function keyWizardAskProviderView(rawKey, warn) {
+  const text = [
+    `🔑 <b>انتخاب Provider</b>`,
+    warn ? `\n⚠️ <b>${esc(warn)}</b>\n` : null,
+    `ارائه‌دهنده‌ی کلید <code>${esc(clip(rawKey, 12))}...</code> تشخیص داده نشد.`,
+    `کدام را تنظیم کنیم؟`,
+  ]
+    .filter((l) => l !== null)
+    .join("\n");
+  const markup = kb(
+    [btn("Google AI Studio", "ak", "p", "google"), btn("OpenRouter", "ak", "p", "openrouter")],
+    [btn("✖️ انصراف", "x")]
+  );
+  return view(text, markup);
+}
+
+export function keyWizardDoneView(added, warn) {
+  const addedMask = added
+    .map((a) => `• <code>${esc(a.label)}</code> [${esc(a.provider)}] — <code>${esc(a.masked)}</code>`)
+    .join("\n");
+  const header =
+    added.length === 1
+      ? `✅ <b>۱ کلید با موفقیت اضافه شد</b>`
+      : `✅ <b>${added.length} کلید با موفقیت اضافه شد</b>`;
+  return view(
+    [header, warn ? `⚠️ <b>${esc(warn)}</b>` : null, ``, addedMask].filter((l) => l !== null).join("\n"),
+    kb([btn("🔑 کلیدها", "kl", 0)], navRow("h"))
+  );
+}
+
+export function editNumView(model, field, errorMsg) {
+  const text = [
+    `✏️ <b>ویرایش عددی ${esc(field)}</b> — <code>${esc(model.name)}</code>`,
+    errorMsg ? `\n⚠️ <b>${esc(errorMsg)}</b>\n` : ``,
+    `عدد صحیح مثبت جدید برای <code>${esc(field)}</code> را بفرست:`,
+  ].join("\n");
+  return view(text, kb([btn("✖️ انصراف", "x")]));
+}
+
+export function renameKeyView(key, errorMsg) {
+  const text = [
+    `✏️ <b>تغییر نام کلید #${key.id}</b>`,
+    errorMsg ? `\n⚠️ <b>${esc(errorMsg)}</b>\n` : ``,
+    `نام جدید (label) را بفرست (مثلاً <code>key-3</code>):`,
+  ].join("\n");
+  return view(text, kb([btn("✖️ انصراف", "x")]));
 }
