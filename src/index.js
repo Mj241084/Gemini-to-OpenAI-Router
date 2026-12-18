@@ -1,5 +1,6 @@
 import { RouterDO } from "./routerDO.js";
 import { handleTelegramWebhook, sendOwnerAlert } from "./telegram.js";
+import { buildAlert } from "./tg/alerts.js";
 import { translateRequestToNative, translateNativeResponseToOpenAi } from "./nativeTranslate.js";
 import {
   translateAnthropicRequestToNative,
@@ -11,6 +12,7 @@ import {
   PROVIDER_ENDPOINTS,
   MAX_ATTEMPTS,
   UPSTREAM_TIMEOUT_MS,
+  MODEL_FAIL_THRESHOLD,
   SEED_MODELS,
   SEED_KEYS,
   DEFAULT_KIND,
@@ -51,6 +53,48 @@ export { RouterDO };
 function getStub(env) {
   const id = env.ROUTER_DO.idFromName("global");
   return env.ROUTER_DO.get(id);
+}
+
+function notify(ctx, env, stub, spec, dedupeKey, dedupeMs = 60_000) {
+  ctx.waitUntil(
+    (async () => {
+      try {
+        if (dedupeKey && !(await stub.tgAlertGate(dedupeKey, dedupeMs))) return;
+        await sendOwnerAlert(env, spec);
+      } catch {}
+    })()
+  );
+}
+
+function reportFail(ctx, env, stub, args) {
+  ctx.waitUntil(
+    (async () => {
+      try {
+        const r = await stub.reportFailure(args);
+        if (r?.breakerOpened) {
+          await sendOwnerAlert(
+            env,
+            buildAlert({
+              level: "warn",
+              title: "مدار قطع شد (circuit breaker)",
+              fields: [
+                ["مدل", r.modelName || `#${args.modelId}`],
+                ["مدت", `${r.cooldownSec}s`],
+                ["دلیل", `${MODEL_FAIL_THRESHOLD} خطای پشت‌سرهم`],
+              ],
+              actions: [
+                [
+                  ["🔄 برگردان مدل", `mb:${args.modelId}`],
+                  ["⛔ غیرفعال", `mt:${args.modelId}:0`],
+                ],
+                [["📊 وضعیت", "st"]],
+              ],
+            })
+          );
+        }
+      } catch {}
+    })()
+  );
 }
 
 export default {
@@ -223,11 +267,27 @@ async function handleChatCompletions(request, env, ctx) {
     if (!candidate) {
       const status = await stub.getStatus();
       const msg = buildExhaustionMessage(status);
-      ctx.waitUntil(
-        sendOwnerAlert(
-          env,
-          `🚨 <b>همه‌ی مدل‌ها/کلیدها exhausted شدن</b>\nاین خطا به Hermes برگشت.\n${escapeHtmlAlert(msg)}`
-        )
+      notify(
+        ctx,
+        env,
+        stub,
+        buildAlert({
+          level: "error",
+          title: "همه‌ی مدل‌ها/کلیدها exhausted شدن",
+          fields: [
+            ["مسیر", "OpenAI-compat"],
+            ["پیام", msg],
+          ],
+          actions: [
+            [
+              ["📊 وضعیت", "st"],
+              ["📦 مدل‌ها", "ml:chat:0"],
+            ],
+            [["🔄 ریست cooldown", "tl:rc"]],
+          ],
+        }),
+        "exh:OpenAI-compat",
+        300_000
       );
       return openAiError(msg, 429, "rate_limit_exceeded");
     }
@@ -271,15 +331,13 @@ async function handleChatCompletions(request, env, ctx) {
       // Treat network failure / timeout as a model-level problem: skip the
       // whole model, not just this key, and move on.
       excludePairs.push(`model:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: 0,
-          errorMessage: `network error: ${networkErr.message || networkErr}`,
-          scope: "model",
-        })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: 0,
+        errorMessage: `network error: ${networkErr.message || networkErr}`,
+        scope: "model",
+      });
       lastErrorPayload = String(networkErr.message || networkErr);
       lastErrorStatus = 502;
       continue;
@@ -289,15 +347,13 @@ async function handleChatCompletions(request, env, ctx) {
     if (upstreamResp.status === 429) {
       const errText = await safeReadText(upstreamResp);
       excludePairs.push(`${candidate.keyId}:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: 429,
-          errorMessage: errText,
-          scope: "key",
-        })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: 429,
+        errorMessage: errText,
+        scope: "key",
+      });
       lastErrorPayload = errText;
       lastErrorStatus = 429;
       continue;
@@ -316,15 +372,13 @@ async function handleChatCompletions(request, env, ctx) {
     if ([502, 503, 504, 524].includes(upstreamResp.status) || isTransient500) {
       const errText = await safeReadText(upstreamResp);
       excludePairs.push(`model:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: upstreamResp.status,
-          errorMessage: errText,
-          scope: "model",
-        })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: upstreamResp.status,
+        errorMessage: errText,
+        scope: "model",
+      });
       lastErrorPayload = errText;
       lastErrorStatus = upstreamResp.status;
       continue;
@@ -335,20 +389,35 @@ async function handleChatCompletions(request, env, ctx) {
     // not fix it, so fail fast and surface Google's real error message.
     if (upstreamResp.status === 400) {
       const errText = await safeReadText(upstreamResp);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: 400,
-          errorMessage: errText,
-          scope: "none",
-        })
-      );
-      ctx.waitUntil(
-        sendOwnerAlert(
-          env,
-          `🚨 <b>خطای ۴۰۰ به Hermes برگشت (بدون retry)</b>\nمدل: ${candidate.modelName}\nکلید: ${candidate.keyLabel || "-"}\n<code>${escapeHtmlAlert(errText.slice(0, 600))}</code>`
-        )
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: 400,
+        errorMessage: errText,
+        scope: "none",
+      });
+      notify(
+        ctx,
+        env,
+        stub,
+        buildAlert({
+          level: "error",
+          title: "خطای ۴۰۰ به Hermes برگشت (بدون retry)",
+          fields: [
+            ["مسیر", "OpenAI-compat"],
+            ["مدل", candidate.modelName],
+            ["کلید", candidate.keyLabel || "-"],
+          ],
+          detail: errText,
+          actions: [
+            [
+              ["📜 لاگ خطاها", "lg:e:10:0"],
+              ["📦 مدل", `md:${candidate.modelId}`],
+            ],
+          ],
+        }),
+        `400:${candidate.modelName}:${errText.slice(0, 80)}`,
+        60_000
       );
       return new Response(errText || JSON.stringify({ error: { message: "Bad request", code: 400 } }), {
         status: 400,
@@ -360,15 +429,13 @@ async function handleChatCompletions(request, env, ctx) {
     if (upstreamResp.status === 401 || upstreamResp.status === 403) {
       const errText = await safeReadText(upstreamResp);
       excludePairs.push(`${candidate.keyId}:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: upstreamResp.status,
-          errorMessage: errText,
-          scope: "key",
-        })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: upstreamResp.status,
+        errorMessage: errText,
+        scope: "key",
+      });
       lastErrorPayload = errText;
       lastErrorStatus = upstreamResp.status;
       continue;
@@ -377,20 +444,35 @@ async function handleChatCompletions(request, env, ctx) {
     // --- any other non-OK status: log and bail out cleanly ---------------
     if (!upstreamResp.ok) {
       const errText = await safeReadText(upstreamResp);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: upstreamResp.status,
-          errorMessage: errText,
-          scope: "none",
-        })
-      );
-      ctx.waitUntil(
-        sendOwnerAlert(
-          env,
-          `🚨 <b>خطای HTTP ${upstreamResp.status} به Hermes برگشت</b>\nمدل: ${candidate.modelName}\nکلید: ${candidate.keyLabel || "-"}\n<code>${escapeHtmlAlert(errText.slice(0, 600))}</code>`
-        )
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: upstreamResp.status,
+        errorMessage: errText,
+        scope: "none",
+      });
+      notify(
+        ctx,
+        env,
+        stub,
+        buildAlert({
+          level: "error",
+          title: `خطای HTTP ${upstreamResp.status} به Hermes برگشت`,
+          fields: [
+            ["مسیر", "OpenAI-compat"],
+            ["مدل", candidate.modelName],
+            ["کلید", candidate.keyLabel || "-"],
+          ],
+          detail: errText,
+          actions: [
+            [
+              ["📜 لاگ خطاها", "lg:e:10:0"],
+              ["📦 مدل", `md:${candidate.modelId}`],
+            ],
+          ],
+        }),
+        `${upstreamResp.status}:${candidate.modelName}:${errText.slice(0, 80)}`,
+        60_000
       );
       return new Response(errText, {
         status: upstreamResp.status,
@@ -436,13 +518,27 @@ async function handleChatCompletions(request, env, ctx) {
     return new Response(respText, { status: 200, headers: { "content-type": "application/json" } });
   }
 
-  ctx.waitUntil(
-    sendOwnerAlert(
-      env,
-      `🚨 <b>تمام ${MAX_ATTEMPTS} تلاش ناموفق بود</b>\nآخرین خطا (HTTP ${lastErrorStatus}):\n<code>${escapeHtmlAlert(
-        String(lastErrorPayload || "unknown").slice(0, 600)
-      )}</code>`
-    )
+  notify(
+    ctx,
+    env,
+    stub,
+    buildAlert({
+      level: "error",
+      title: `تمام ${MAX_ATTEMPTS} تلاش ناموفق بود`,
+      fields: [
+        ["مسیر", "OpenAI-compat"],
+        ["آخرین HTTP", lastErrorStatus],
+      ],
+      detail: lastErrorPayload || "unknown",
+      actions: [
+        [
+          ["📊 وضعیت", "st"],
+          ["📜 لاگ", "lg:e:10:0"],
+        ],
+      ],
+    }),
+    "fail:OpenAI-compat",
+    120_000
   );
   return openAiError(
     `All retry attempts were exhausted. Last upstream error: ${lastErrorPayload || "unknown"}`,
@@ -489,8 +585,27 @@ async function handleAnthropicMessages(request, env, ctx) {
     if (!candidate) {
       const status = await stub.getStatus();
       const msg = buildExhaustionMessage(status);
-      ctx.waitUntil(
-        sendOwnerAlert(env, `🚨 <b>همه‌ی مدل‌ها/کلیدها exhausted شدن (Anthropic bridge)</b>\n${escapeHtmlAlert(msg)}`)
+      notify(
+        ctx,
+        env,
+        stub,
+        buildAlert({
+          level: "error",
+          title: "همه‌ی مدل‌ها/کلیدها exhausted شدن",
+          fields: [
+            ["مسیر", "Anthropic bridge"],
+            ["پیام", msg],
+          ],
+          actions: [
+            [
+              ["📊 وضعیت", "st"],
+              ["📦 مدل‌ها", "ml:chat:0"],
+            ],
+            [["🔄 ریست cooldown", "tl:rc"]],
+          ],
+        }),
+        "exh:Anthropic bridge",
+        300_000
       );
       return anthropicError(msg, 429, "rate_limit_error");
     }
@@ -518,15 +633,13 @@ async function handleAnthropicMessages(request, env, ctx) {
       });
     } catch (networkErr) {
       excludePairs.push(`model:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: 0,
-          errorMessage: `network error: ${networkErr.message || networkErr}`,
-          scope: "model",
-        })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: 0,
+        errorMessage: `network error: ${networkErr.message || networkErr}`,
+        scope: "model",
+      });
       lastErrorPayload = String(networkErr.message || networkErr);
       lastErrorStatus = 502;
       continue;
@@ -535,9 +648,13 @@ async function handleAnthropicMessages(request, env, ctx) {
     if (upstreamResp.status === 429) {
       const errText = await safeReadText(upstreamResp);
       excludePairs.push(`${candidate.keyId}:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({ keyId: candidate.keyId, modelId: candidate.modelId, httpStatus: 429, errorMessage: errText, scope: "key" })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: 429,
+        errorMessage: errText,
+        scope: "key",
+      });
       lastErrorPayload = errText;
       lastErrorStatus = 429;
       continue;
@@ -547,15 +664,13 @@ async function handleAnthropicMessages(request, env, ctx) {
     if ([502, 503, 504, 524].includes(upstreamResp.status) || isTransient500) {
       const errText = await safeReadText(upstreamResp);
       excludePairs.push(`model:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: upstreamResp.status,
-          errorMessage: errText,
-          scope: "model",
-        })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: upstreamResp.status,
+        errorMessage: errText,
+        scope: "model",
+      });
       lastErrorPayload = errText;
       lastErrorStatus = upstreamResp.status;
       continue;
@@ -563,14 +678,35 @@ async function handleAnthropicMessages(request, env, ctx) {
 
     if (upstreamResp.status === 400) {
       const errText = await safeReadText(upstreamResp);
-      ctx.waitUntil(
-        stub.reportFailure({ keyId: candidate.keyId, modelId: candidate.modelId, httpStatus: 400, errorMessage: errText, scope: "none" })
-      );
-      ctx.waitUntil(
-        sendOwnerAlert(
-          env,
-          `🚨 <b>خطای ۴۰۰ (Anthropic bridge، بدون retry)</b>\nمدل: ${candidate.modelName}\n<code>${escapeHtmlAlert(errText.slice(0, 600))}</code>`
-        )
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: 400,
+        errorMessage: errText,
+        scope: "none",
+      });
+      notify(
+        ctx,
+        env,
+        stub,
+        buildAlert({
+          level: "error",
+          title: "خطای ۴۰۰ (بدون retry)",
+          fields: [
+            ["مسیر", "Anthropic bridge"],
+            ["مدل", candidate.modelName],
+            ["کلید", candidate.keyLabel || "-"],
+          ],
+          detail: errText,
+          actions: [
+            [
+              ["📜 لاگ خطاها", "lg:e:10:0"],
+              ["📦 مدل", `md:${candidate.modelId}`],
+            ],
+          ],
+        }),
+        `400:${candidate.modelName}:${errText.slice(0, 80)}`,
+        60_000
       );
       return anthropicError(errText || "Bad request.", 400, "invalid_request_error");
     }
@@ -578,15 +714,13 @@ async function handleAnthropicMessages(request, env, ctx) {
     if (upstreamResp.status === 401 || upstreamResp.status === 403) {
       const errText = await safeReadText(upstreamResp);
       excludePairs.push(`${candidate.keyId}:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: upstreamResp.status,
-          errorMessage: errText,
-          scope: "key",
-        })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: upstreamResp.status,
+        errorMessage: errText,
+        scope: "key",
+      });
       lastErrorPayload = errText;
       lastErrorStatus = upstreamResp.status;
       continue;
@@ -594,20 +728,35 @@ async function handleAnthropicMessages(request, env, ctx) {
 
     if (!upstreamResp.ok) {
       const errText = await safeReadText(upstreamResp);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: upstreamResp.status,
-          errorMessage: errText,
-          scope: "none",
-        })
-      );
-      ctx.waitUntil(
-        sendOwnerAlert(
-          env,
-          `🚨 <b>خطای HTTP ${upstreamResp.status} (Anthropic bridge)</b>\nمدل: ${candidate.modelName}\n<code>${escapeHtmlAlert(errText.slice(0, 600))}</code>`
-        )
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: upstreamResp.status,
+        errorMessage: errText,
+        scope: "none",
+      });
+      notify(
+        ctx,
+        env,
+        stub,
+        buildAlert({
+          level: "error",
+          title: `خطای HTTP ${upstreamResp.status}`,
+          fields: [
+            ["مسیر", "Anthropic bridge"],
+            ["مدل", candidate.modelName],
+            ["کلید", candidate.keyLabel || "-"],
+          ],
+          detail: errText,
+          actions: [
+            [
+              ["📜 لاگ خطاها", "lg:e:10:0"],
+              ["📦 مدل", `md:${candidate.modelId}`],
+            ],
+          ],
+        }),
+        `${upstreamResp.status}:${candidate.modelName}:${errText.slice(0, 80)}`,
+        60_000
       );
       return anthropicError(errText || "Upstream error.", upstreamResp.status >= 500 ? 502 : upstreamResp.status, "api_error");
     }
@@ -659,13 +808,27 @@ async function handleAnthropicMessages(request, env, ctx) {
     return json(anthropicJson);
   }
 
-  ctx.waitUntil(
-    sendOwnerAlert(
-      env,
-      `🚨 <b>تمام ${MAX_ATTEMPTS} تلاش ناموفق بود (Anthropic bridge)</b>\nآخرین خطا (HTTP ${lastErrorStatus}):\n<code>${escapeHtmlAlert(
-        String(lastErrorPayload || "unknown").slice(0, 600)
-      )}</code>`
-    )
+  notify(
+    ctx,
+    env,
+    stub,
+    buildAlert({
+      level: "error",
+      title: `تمام ${MAX_ATTEMPTS} تلاش ناموفق بود`,
+      fields: [
+        ["مسیر", "Anthropic bridge"],
+        ["آخرین HTTP", lastErrorStatus],
+      ],
+      detail: lastErrorPayload || "unknown",
+      actions: [
+        [
+          ["📊 وضعیت", "st"],
+          ["📜 لاگ", "lg:e:10:0"],
+        ],
+      ],
+    }),
+    "fail:Anthropic bridge",
+    120_000
   );
   return anthropicError(
     `All retry attempts were exhausted. Last upstream error: ${lastErrorPayload || "unknown"}`,
@@ -750,8 +913,27 @@ async function handleEmbeddings(request, env, ctx) {
     if (!candidate) {
       const status = await stub.getStatus();
       const msg = buildExhaustionMessage(status);
-      ctx.waitUntil(
-        sendOwnerAlert(env, `🚨 <b>مدل/کلید embedding ای در دسترس نیست</b>\n${escapeHtmlAlert(msg)}`)
+      notify(
+        ctx,
+        env,
+        stub,
+        buildAlert({
+          level: "error",
+          title: "همه‌ی مدل‌ها/کلیدها exhausted شدن",
+          fields: [
+            ["مسیر", "Embeddings"],
+            ["پیام", msg],
+          ],
+          actions: [
+            [
+              ["📊 وضعیت", "st"],
+              ["📦 مدل‌ها", "ml:embedding:0"],
+            ],
+            [["🔄 ریست cooldown", "tl:rc"]],
+          ],
+        }),
+        "exh:Embeddings",
+        300_000
       );
       return openAiError(msg, 429, "rate_limit_exceeded");
     }
@@ -794,15 +976,13 @@ async function handleEmbeddings(request, env, ctx) {
       });
     } catch (networkErr) {
       excludePairs.push(`model:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: 0,
-          errorMessage: `network error: ${networkErr.message || networkErr}`,
-          scope: "model",
-        })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: 0,
+        errorMessage: `network error: ${networkErr.message || networkErr}`,
+        scope: "model",
+      });
       lastErrorPayload = String(networkErr.message || networkErr);
       continue;
     }
@@ -810,9 +990,13 @@ async function handleEmbeddings(request, env, ctx) {
     if (upstreamResp.status === 429) {
       const errText = await safeReadText(upstreamResp);
       excludePairs.push(`${candidate.keyId}:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({ keyId: candidate.keyId, modelId: candidate.modelId, httpStatus: 429, errorMessage: errText, scope: "key" })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: 429,
+        errorMessage: errText,
+        scope: "key",
+      });
       lastErrorPayload = errText;
       lastErrorStatus = 429;
       continue;
@@ -821,15 +1005,13 @@ async function handleEmbeddings(request, env, ctx) {
     if ([502, 503, 504, 524].includes(upstreamResp.status)) {
       const errText = await safeReadText(upstreamResp);
       excludePairs.push(`model:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({
-          keyId: candidate.keyId,
-          modelId: candidate.modelId,
-          httpStatus: upstreamResp.status,
-          errorMessage: errText,
-          scope: "model",
-        })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: upstreamResp.status,
+        errorMessage: errText,
+        scope: "model",
+      });
       lastErrorPayload = errText;
       lastErrorStatus = upstreamResp.status;
       continue;
@@ -839,15 +1021,39 @@ async function handleEmbeddings(request, env, ctx) {
       const errText = await safeReadText(upstreamResp);
       const scope = upstreamResp.status === 401 || upstreamResp.status === 403 ? "key" : "none";
       if (scope === "key") excludePairs.push(`${candidate.keyId}:${candidate.modelId}`);
-      ctx.waitUntil(
-        stub.reportFailure({ keyId: candidate.keyId, modelId: candidate.modelId, httpStatus: upstreamResp.status, errorMessage: errText, scope })
-      );
+      reportFail(ctx, env, stub, {
+        keyId: candidate.keyId,
+        modelId: candidate.modelId,
+        httpStatus: upstreamResp.status,
+        errorMessage: errText,
+        scope,
+      });
       if (scope === "none") {
-        ctx.waitUntil(
-          sendOwnerAlert(
-            env,
-            `🚨 <b>خطای HTTP ${upstreamResp.status} از embedding به caller برگشت</b>\nمدل: ${candidate.modelName}\n<code>${escapeHtmlAlert(errText.slice(0, 600))}</code>`
-          )
+        notify(
+          ctx,
+          env,
+          stub,
+          buildAlert({
+            level: "error",
+            title:
+              upstreamResp.status === 400
+                ? "خطای ۴۰۰ (بدون retry)"
+                : `خطای HTTP ${upstreamResp.status}`,
+            fields: [
+              ["مسیر", "Embeddings"],
+              ["مدل", candidate.modelName],
+              ["کلید", candidate.keyLabel || "-"],
+            ],
+            detail: errText,
+            actions: [
+              [
+                ["📜 لاگ خطاها", "lg:e:10:0"],
+                ["📦 مدل", `md:${candidate.modelId}`],
+              ],
+            ],
+          }),
+          `${upstreamResp.status}:${candidate.modelName}:${errText.slice(0, 80)}`,
+          60_000
         );
         return new Response(errText, { status: upstreamResp.status, headers: { "content-type": "application/json" } });
       }
@@ -881,6 +1087,28 @@ async function handleEmbeddings(request, env, ctx) {
     });
   }
 
+  notify(
+    ctx,
+    env,
+    stub,
+    buildAlert({
+      level: "error",
+      title: `تمام ${MAX_ATTEMPTS} تلاش ناموفق بود`,
+      fields: [
+        ["مسیر", "Embeddings"],
+        ["آخرین HTTP", lastErrorStatus],
+      ],
+      detail: lastErrorPayload || "unknown",
+      actions: [
+        [
+          ["📊 وضعیت", "st"],
+          ["📜 لاگ", "lg:e:10:0"],
+        ],
+      ],
+    }),
+    "fail:Embeddings",
+    120_000
+  );
   return openAiError(
     `All retry attempts were exhausted. Last upstream error: ${lastErrorPayload || "unknown"}`,
     lastErrorStatus,
@@ -1109,13 +1337,6 @@ function buildExhaustionMessage(status) {
   );
 }
 
-function escapeHtmlAlert(str) {
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
 function handleStreamingSuccess(upstreamResp, stub, candidate, latencyMs, ctx) {
   const [clientStream, logStream] = upstreamResp.body.tee();
   ctx.waitUntil(extractUsageFromStreamAndLog(logStream, stub, candidate, latencyMs));
@@ -1337,8 +1558,27 @@ export async function handleGoogleNative(request, env, ctx, route) {
     if (!candidate) {
       const status = await stub.getStatus();
       const msg = buildExhaustionMessage(status);
-      ctx.waitUntil(
-        sendOwnerAlert(env, `🚨 <b>همه‌ی مدل‌ها/کلیدها exhausted شدن (Google native)</b>\n${escapeHtmlAlert(msg)}`)
+      notify(
+        ctx,
+        env,
+        stub,
+        buildAlert({
+          level: "error",
+          title: "همه‌ی مدل‌ها/کلیدها exhausted شدن",
+          fields: [
+            ["مسیر", "Google native"],
+            ["پیام", msg],
+          ],
+          actions: [
+            [
+              ["📊 وضعیت", "st"],
+              ["📦 مدل‌ها", `ml:${kind}:0`],
+            ],
+            [["🔄 ریست cooldown", "tl:rc"]],
+          ],
+        }),
+        "exh:Google native",
+        300_000
       );
       return googleError(msg, 429, "RESOURCE_EXHAUSTED");
     }
@@ -1349,9 +1589,7 @@ export async function handleGoogleNative(request, env, ctx, route) {
     }
 
     const fail = (httpStatus, errorMessage, scope) =>
-      ctx.waitUntil(
-        stub.reportFailure({ keyId: candidate.keyId, modelId: candidate.modelId, httpStatus, errorMessage, scope })
-      );
+      reportFail(ctx, env, stub, { keyId: candidate.keyId, modelId: candidate.modelId, httpStatus, errorMessage, scope });
 
     const attemptBody = normalizeThinking(rewriteModelFields(action, body, candidate.modelName), {
       modelName: candidate.modelName,
@@ -1408,11 +1646,28 @@ export async function handleGoogleNative(request, env, ctx, route) {
     if (upstreamResp.status === 400) {
       const errText = await safeReadText(upstreamResp);
       fail(400, errText, "none");
-      ctx.waitUntil(
-        sendOwnerAlert(
-          env,
-          `🚨 <b>خطای ۴۰۰ (Google native، بدون retry)</b>\nمدل: ${candidate.modelName}\nکلید: ${candidate.keyLabel || "-"}\n<code>${escapeHtmlAlert(errText.slice(0, 600))}</code>`
-        )
+      notify(
+        ctx,
+        env,
+        stub,
+        buildAlert({
+          level: "error",
+          title: "خطای ۴۰۰ (بدون retry)",
+          fields: [
+            ["مسیر", "Google native"],
+            ["مدل", candidate.modelName],
+            ["کلید", candidate.keyLabel || "-"],
+          ],
+          detail: errText,
+          actions: [
+            [
+              ["📜 لاگ خطاها", "lg:e:10:0"],
+              ["📦 مدل", `md:${candidate.modelId}`],
+            ],
+          ],
+        }),
+        `400:${candidate.modelName}:${errText.slice(0, 80)}`,
+        60_000
       );
       return withCors(
         new Response(
@@ -1436,11 +1691,28 @@ export async function handleGoogleNative(request, env, ctx, route) {
     if (!upstreamResp.ok) {
       const errText = await safeReadText(upstreamResp);
       fail(upstreamResp.status, errText, "none");
-      ctx.waitUntil(
-        sendOwnerAlert(
-          env,
-          `🚨 <b>خطای HTTP ${upstreamResp.status} (Google native)</b>\nمدل: ${candidate.modelName}\n<code>${escapeHtmlAlert(errText.slice(0, 600))}</code>`
-        )
+      notify(
+        ctx,
+        env,
+        stub,
+        buildAlert({
+          level: "error",
+          title: `خطای HTTP ${upstreamResp.status}`,
+          fields: [
+            ["مسیر", "Google native"],
+            ["مدل", candidate.modelName],
+            ["کلید", candidate.keyLabel || "-"],
+          ],
+          detail: errText,
+          actions: [
+            [
+              ["📜 لاگ خطاها", "lg:e:10:0"],
+              ["📦 مدل", `md:${candidate.modelId}`],
+            ],
+          ],
+        }),
+        `${upstreamResp.status}:${candidate.modelName}:${errText.slice(0, 80)}`,
+        60_000
       );
       return withCors(
         new Response(errText, {
@@ -1502,13 +1774,27 @@ export async function handleGoogleNative(request, env, ctx, route) {
     );
   }
 
-  ctx.waitUntil(
-    sendOwnerAlert(
-      env,
-      `🚨 <b>تمام ${MAX_ATTEMPTS} تلاش ناموفق بود (Google native)</b>\nآخرین خطا (HTTP ${lastErrorStatus}):\n<code>${escapeHtmlAlert(
-        String(lastErrorPayload || "unknown").slice(0, 600)
-      )}</code>`
-    )
+  notify(
+    ctx,
+    env,
+    stub,
+    buildAlert({
+      level: "error",
+      title: `تمام ${MAX_ATTEMPTS} تلاش ناموفق بود`,
+      fields: [
+        ["مسیر", "Google native"],
+        ["آخرین HTTP", lastErrorStatus],
+      ],
+      detail: lastErrorPayload || "unknown",
+      actions: [
+        [
+          ["📊 وضعیت", "st"],
+          ["📜 لاگ", "lg:e:10:0"],
+        ],
+      ],
+    }),
+    "fail:Google native",
+    120_000
   );
   return googleError(
     `All retry attempts were exhausted. Last upstream error: ${lastErrorPayload || "unknown"}`,
