@@ -217,44 +217,47 @@ curl -X POST https://<your-worker>.workers.dev/admin/query \
 
 ---
 
-## ۵) بات تلگرام — مدیریت بدون هیچ لاگین
+## ۵) بات تلگرام — پنل مدیریتی تعاملی (بدون لاگین)
 
 ### راه‌اندازی
 ```bash
-npx wrangler secret put TELEGRAM_BOT_TOKEN       # از @BotFather
-npx wrangler secret put TELEGRAM_OWNER_CHAT_ID   # از @userinfobot
-npx wrangler secret put TELEGRAM_WEBHOOK_SECRET  # اختیاری، یک رشته‌ی تصادفی
+pnpm exec wrangler secret put TELEGRAM_BOT_TOKEN       # از @BotFather
+pnpm exec wrangler secret put TELEGRAM_OWNER_CHAT_ID   # از @userinfobot (الزامی — بدون آن بات fail-closed است)
+pnpm exec wrangler secret put TELEGRAM_WEBHOOK_SECRET  # اختیاری، یک رشته‌ی تصادفی
 
-npx wrangler deploy
+pnpm run deploy
 
 curl "https://<your-worker>.workers.dev/admin/telegram/setup" \
   -H "Authorization: Bearer <ADMIN_TOKEN>"
 ```
-بعد توی تلگرام `/start` رو بزن.
+بعد توی تلگرام `/menu` (یا `/start`) رو بزن. **همه‌چیز دکمه‌ای و edit-in-place است**؛ وبهوک فوری `200` برمی‌گرداند و پردازش با `ctx.waitUntil` انجام می‌شود.
 
-### دستورات
+### صفحه‌ها و امکانات پنل
+- **🏠 خانه (`/menu`)**: خلاصه وضعیت سلامت (🟢/🟡/🔴)، آمار ۲۴ ساعته، مدارهای قطع‌شده، زمان باقی‌مانده تا ریست روزانه و دکمه‌های دسترسی به تمام بخش‌ها.
+- **📊 وضعیت (`/status`)**: نمایش لحظه‌ای مصرف `rpm`/`rpd`، cooldown کلیدها و circuit breaker مدل‌ها.
+- **📦 مدل‌ها (`/models`)**: تب‌های `Chat` / `TTS` / `Embed` با صفحه‌بندی ۸تایی، دکمه‌ی سریع فعال/غیرفعال (idempotent)، جزئیات مدل، ویرایش عددی `rpm`/`rpd` با دکمه‌های ➕➖ یا مقدار دقیق، تغییر `Thinking` پیش‌فرض، ریست breaker/cooldown و حذف با صفحه‌ی تأیید.
+- **🔀 اولویت (`/priority [auto|fast|stable]`)**: جابه‌جایی مدل‌ها (⏫🔼🔽⏬) در هر سه حالت `auto` / `fast` / `stable` و بین `kind`های مختلف با reindex خودکار ۱..N.
+- **🔑 کلیدها (`/keys`)**: لیست کلیدها با صفحه‌بندی، فعال/غیرفعال، تغییر نام (label)، ریست cooldown، نمایش کامل کلید در پیام جداگانه با `<tg-spoiler>` + دکمه‌ی حذف سریع، و حذف کلید با تأیید.
+- **📜 لاگ‌ها (`/logs`) و 📈 آمار (`/stats`)**: فیلتر خطا/موفق/همه، تغییر تعداد، صفحه‌بندی `offset`، و آمار بازه‌های `1h`/`6h`/`24h`/`7d`.
+- **🛠 ابزارها**: Seed اولیه (با تأیید و هشدار بازنویسی)، ریست یک‌جای همه‌ی cooldownها، ثبت منوی دستورات (`setMyCommands`) و وضعیت Webhook (`getWebhookInfo`).
+
+### ویزاردهای تعاملی (افزودن مدل و کلید)
+- **➕ مدل جدید**: انتخاب نوع (`chat`/`tts`/`embedding`)، ارائه‌دهنده (`Google`/`OpenRouter`)، نام، حدود `rpm`/`rpd` (پریست یا متنی)، سطوح `Thinking` و تأیید نهایی.
+- **➕ کلید جدید**: ارسال یک یا چند کلید در خطوط جداگانه؛ تشخیص خودکار provider از روی پیشوند (`AIza`/`AQ.` → Google، `sk-or-` → OpenRouter)، **حذف فوری پیام حاوی کلید از چت** و ثبت label خودکار.
+
+### هشدارهای ساختاریافته و اقدام‌پذیر
+هر خطایی که واقعاً به caller برگردد (400، exhaustion، اتمام retryها، یا **باز شدن circuit breaker**) به‌صورت پیام 🚨/⚠️ ساختاریافته همراه با دکمه‌های اقدام (`📊 وضعیت`، `📜 لاگ خطاها`، `🔄 برگردان مدل`، `🔄 ریست cooldown`) و مکانیزم dedupe (جلوگیری از اسپم) ارسال می‌شود.
+
+### میان‌برهای متنی قدیمی (Power-User)
 ```
-/status                  — وضعیت لحظه‌ای هر کلید/مدل + circuit breaker
-/models                  — لیست مدل‌ها با اولویت، provider، kind
-/priority                — تغییر اولویت با دکمه‌های ⬆️⬇️
-/keys                    — لیست کلیدها (ماسک‌شده)
-/logs [تعداد] [status]   — لاگ‌های اخیر
-/stats [ساعت]            — آمار تجمیعی
-
 /addmodel <name> <order> <rpm> <rpd> [levels_csv|none] [default] [provider=openrouter] [kind=tts|embedding]
 /addkey <api_key> [label] [provider=openrouter]
-
+/setprio <name> <order> [auto|fast|stable]
 /enablemodel <name> — /disablemodel <name>
 /enablekey <id>     — /disablekey <id>
-/delmodel <name>
-/delkey <id>
-
-/seed   — ثبت خودکار مدل‌ها و کلیدهای اولیه
-/help
+/delmodel <name>    — /delkey <id>
+/seed — /cancel — /help
 ```
-
-هر وقت یک خطا واقعاً به caller برگرده (نه یک retry داخلی که خودش حل شده)، همون لحظه یک
-پیام 🚨 در همین چت دریافت می‌کنی.
 
 ---
 
@@ -418,7 +421,7 @@ curl -X POST https://<your-worker>.workers.dev/v1/embeddings \
 3. **۴۲۹** → همون کلید برای همون مدل موقتاً کنار گذاشته می‌شه، تلاش با کلید بعدی همون
    مدل.
 4. **۵۰۲/۵۰۳/۵۰۴** یا خطای شبکه → کل مدل کنار گذاشته می‌شه، تلاش با مدل بعدی. بعد از
-   **۳ بار پشت‌سرهم** روی یک مدل، آن مدل ۶۰ ثانیه کاملاً از چرخه‌ی انتخاب خارج می‌شه
+   **۳ بار پشت‌سرهم** روی یک مدل، آن مدل ۱۲۰ ثانیه کاملاً از چرخه‌ی انتخاب خارج می‌شه
    (circuit breaker، `MODEL_FAIL_THRESHOLD`/`MODEL_UNAVAILABLE_COOLDOWN_MS` در
    `config.js`) تا درخواست‌های بعدی حتی امتحانش هم نکنن.
 5. **۴۰۰** → fail-fast، بدون retry (معمولاً یعنی خودِ درخواست مشکل داره).
