@@ -84,6 +84,11 @@ CREATE TABLE IF NOT EXISTS tg_state (
   data TEXT NOT NULL,
   expires_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS tg_prefs (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `;
 
 // Columns added after the initial release. CREATE TABLE above already
@@ -338,11 +343,11 @@ export class RouterDO extends DurableObjectBase {
   }
 
   /**
-   * Moves a model in priority (up/down/top/bottom) and reindexes order column
+   * Moves a model in priority (up/down/top/bottom/to) and reindexes order column
    * (order_num, order_fast, or order_stable) cleanly as 1..N for that mode and kind.
    */
-  // direction: "up" | "down" | "top" | "bottom"
-  async swapModelOrder({ modelId, direction, mode = "auto" }) {
+  // direction: "up" | "down" | "top" | "bottom" | "to"
+  async swapModelOrder({ modelId, direction, mode = "auto", position }) {
     const col = mode === "fast" ? "order_fast" : mode === "stable" ? "order_stable" : "order_num";
     const target = this.modelsCache.find((m) => m.id === modelId);
     if (!target) throw new Error(`model id ${modelId} not found`);
@@ -356,6 +361,7 @@ export class RouterDO extends DurableObjectBase {
     else if (direction === "down") j = i + 1;
     else if (direction === "top") j = 0;
     else if (direction === "bottom") j = group.length - 1;
+    else if (direction === "to") j = Math.max(0, Math.min(group.length - 1, Number(position) - 1));
     else throw new Error(`bad direction ${direction}`);
     if (j < 0 || j >= group.length || j === i) return { moved: false };
     const [m] = group.splice(i, 1);
@@ -771,6 +777,20 @@ export class RouterDO extends DurableObjectBase {
 
   async tgClearState(chatId) {
     this.ctx.storage.sql.exec(`DELETE FROM tg_state WHERE chat_id=?`, String(chatId));
+    return { ok: true };
+  }
+
+  async tgGetPref(key, def = null) {
+    const row = rowsOf(this.ctx.storage.sql.exec(`SELECT value FROM tg_prefs WHERE key=?`, key))[0];
+    return row ? row.value : def;
+  }
+
+  async tgSetPref(key, value) {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO tg_prefs (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+      key,
+      String(value)
+    );
     return { ok: true };
   }
 
