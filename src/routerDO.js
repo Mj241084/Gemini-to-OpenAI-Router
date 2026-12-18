@@ -78,6 +78,12 @@ CREATE TABLE IF NOT EXISTS logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts);
+
+CREATE TABLE IF NOT EXISTS tg_state (
+  chat_id TEXT PRIMARY KEY,
+  data TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
 `;
 
 // Columns added after the initial release. CREATE TABLE above already
@@ -254,8 +260,8 @@ export class RouterDO extends DurableObjectBase {
     provider = DEFAULT_PROVIDER,
     kind = DEFAULT_KIND,
     order = 100,
-    order_fast = 100,
-    order_stable = 100,
+    order_fast,
+    order_stable,
     rpm,
     rpd,
     thinking_levels,
@@ -332,39 +338,38 @@ export class RouterDO extends DurableObjectBase {
   }
 
   /**
-   * Moves a model one slot up or down in priority by swapping its order column
-   * (order_num, order_fast, or order_stable) with its immediate neighbor
-   * in the currently sorted list for that mode and kind.
+   * Moves a model in priority (up/down/top/bottom) and reindexes order column
+   * (order_num, order_fast, or order_stable) cleanly as 1..N for that mode and kind.
    */
+  // direction: "up" | "down" | "top" | "bottom"
   async swapModelOrder({ modelId, direction, mode = "auto" }) {
-    const orderCol = mode === "fast" ? "order_fast" : mode === "stable" ? "order_stable" : "order_num";
-    const targetModel = this.modelsCache.find((m) => m.id === modelId);
-    if (!targetModel) throw new Error(`model id ${modelId} not found`);
-
-    // Only sort and swap among models of the same kind (e.g. chat models)
-    const targetKind = targetModel.kind || "chat";
-    const models = this.modelsCache
-      .filter((m) => (m.kind || "chat") === targetKind)
-      .sort((a, b) => (a[orderCol] ?? 100) - (b[orderCol] ?? 100) || a.id - b.id);
-
-    const idx = models.findIndex((m) => m.id === modelId);
-    if (idx === -1) throw new Error(`model id ${modelId} not found`);
-    const swapIdx = direction === "up" ? idx - 1 : idx + 1;
-    if (swapIdx < 0 || swapIdx >= models.length) return { moved: false };
-    const a = models[idx];
-    const b = models[swapIdx];
+    const col = mode === "fast" ? "order_fast" : mode === "stable" ? "order_stable" : "order_num";
+    const target = this.modelsCache.find((m) => m.id === modelId);
+    if (!target) throw new Error(`model id ${modelId} not found`);
+    const kind = target.kind || "chat";
+    const group = this.modelsCache
+      .filter((m) => (m.kind || "chat") === kind)
+      .sort((a, b) => (a[col] ?? 100) - (b[col] ?? 100) || a.id - b.id);
+    const i = group.findIndex((m) => m.id === modelId);
+    let j;
+    if (direction === "up") j = i - 1;
+    else if (direction === "down") j = i + 1;
+    else if (direction === "top") j = 0;
+    else if (direction === "bottom") j = group.length - 1;
+    else throw new Error(`bad direction ${direction}`);
+    if (j < 0 || j >= group.length || j === i) return { moved: false };
+    const [m] = group.splice(i, 1);
+    group.splice(j, 0, m);
     const now = Date.now();
-    const valA = a[orderCol] ?? 100;
-    const valB = b[orderCol] ?? 100;
-
-    this.ctx.storage.sql.exec(`UPDATE models SET ${orderCol}=?, updated_at=? WHERE id=?`, valB, now, a.id);
-    this.ctx.storage.sql.exec(`UPDATE models SET ${orderCol}=?, updated_at=? WHERE id=?`, valA, now, b.id);
-    
-    const freshA = this._modelById(a.id);
-    const freshB = this._modelById(b.id);
-    this._upsertModelIntoCache(freshA);
-    this._upsertModelIntoCache(freshB);
-    return { moved: true };
+    group.forEach((mm, idx) => {
+      const v = idx + 1;
+      if (mm[col] !== v) {
+        this.ctx.storage.sql.exec(`UPDATE models SET ${col}=?, updated_at=? WHERE id=?`, v, now, mm.id);
+        mm[col] = v;
+        mm.updated_at = now;
+      }
+    });
+    return { moved: true, position: j + 1, total: group.length };
   }
 
   async deleteModel(name) {
@@ -609,6 +614,7 @@ export class RouterDO extends DurableObjectBase {
    */
   async reportFailure({ keyId, modelId, httpStatus, errorMessage, scope }) {
     const now = Date.now();
+    let breakerOpened = false;
     if (scope === "key") {
       const minuteWindow = getMinuteWindow(now);
       const dayWindow = getIranDayWindow(now);
@@ -632,6 +638,7 @@ export class RouterDO extends DurableObjectBase {
         if (newStreak >= MODEL_FAIL_THRESHOLD) {
           model.fail_streak = 0;
           model.unavailable_until = now + MODEL_UNAVAILABLE_COOLDOWN_MS;
+          breakerOpened = true;
         } else {
           model.fail_streak = newStreak;
         }
@@ -651,7 +658,12 @@ export class RouterDO extends DurableObjectBase {
     } catch {
       // ignore log failure
     }
-    return { ok: true };
+    return {
+      ok: true,
+      breakerOpened,
+      modelName: model?.name,
+      cooldownSec: MODEL_UNAVAILABLE_COOLDOWN_MS / 1000,
+    };
   }
 
   // -------------------------------------------------------------------
@@ -666,6 +678,7 @@ export class RouterDO extends DurableObjectBase {
     const keys = [...this.keysCache].sort((a, b) => a.id - b.id);
 
     const result = models.map((model) => ({
+      id: model.id,
       name: model.name,
       provider: model.provider || "google",
       kind: model.kind || "chat",
@@ -712,18 +725,97 @@ export class RouterDO extends DurableObjectBase {
     };
   }
 
-  async getLogs({ limit = 50, status = null } = {}) {
+  async getLogs({ limit = 50, status = null, offset = 0 } = {}) {
     const lim = Math.max(1, Math.min(500, limit | 0));
+    const off = Math.max(0, offset | 0);
     const rows = status
       ? rowsOf(
           this.ctx.storage.sql.exec(
-            `SELECT * FROM logs WHERE status = ? ORDER BY id DESC LIMIT ?`,
+            `SELECT * FROM logs WHERE status = ? ORDER BY id DESC LIMIT ? OFFSET ?`,
             status,
-            lim
+            lim,
+            off
           )
         )
-      : rowsOf(this.ctx.storage.sql.exec(`SELECT * FROM logs ORDER BY id DESC LIMIT ?`, lim));
+      : rowsOf(this.ctx.storage.sql.exec(`SELECT * FROM logs ORDER BY id DESC LIMIT ? OFFSET ?`, lim, off));
     return rows;
+  }
+
+  // ---- Telegram wizard state (TTL-based) ----
+  async tgGetState(chatId) {
+    const row = rowsOf(
+      this.ctx.storage.sql.exec(`SELECT data, expires_at FROM tg_state WHERE chat_id=?`, String(chatId))
+    )[0];
+    if (!row) return null;
+    if (row.expires_at < Date.now()) {
+      this.ctx.storage.sql.exec(`DELETE FROM tg_state WHERE chat_id=?`, String(chatId));
+      return null;
+    }
+    try {
+      return JSON.parse(row.data);
+    } catch {
+      return null;
+    }
+  }
+
+  async tgSetState(chatId, state, ttlMs = 10 * 60 * 1000) {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO tg_state (chat_id,data,expires_at) VALUES (?,?,?)
+       ON CONFLICT(chat_id) DO UPDATE SET data=excluded.data, expires_at=excluded.expires_at`,
+      String(chatId),
+      JSON.stringify(state),
+      Date.now() + ttlMs
+    );
+    return { ok: true };
+  }
+
+  async tgClearState(chatId) {
+    this.ctx.storage.sql.exec(`DELETE FROM tg_state WHERE chat_id=?`, String(chatId));
+    return { ok: true };
+  }
+
+  // ---- Alert dedupe (in-memory; reset on eviction is acceptable) ----
+  async tgAlertGate(key, windowMs = 60_000) {
+    this._alertSeen ??= new Map();
+    const now = Date.now();
+    if (now - (this._alertSeen.get(key) || 0) < windowMs) return false;
+    this._alertSeen.set(key, now);
+    if (this._alertSeen.size > 200) this._alertSeen.clear();
+    return true;
+  }
+
+  // ---- Single model (same shape as listModels items) ----
+  async getModel(id) {
+    const m = this.modelsCache.find((x) => x.id === id);
+    return m ? { ...m, enabled: !!m.enabled, thinking_levels: JSON.parse(m.thinking_levels) } : null;
+  }
+
+  // ---- Resets ----
+  async resetModelBreaker(modelId) {
+    const m = this.modelsCache.find((x) => x.id === modelId);
+    if (!m) throw new Error("model not found");
+    m.fail_streak = 0;
+    m.unavailable_until = 0;
+    this._persistModelBreaker(m);
+    return { ok: true };
+  }
+
+  // scope: {keyId?, modelId?}. بدون scope یعنی همه. شمارنده‌های "999999" (ناشی از 429) هم صفر می‌شن.
+  async resetCooldowns({ keyId = null, modelId = null } = {}) {
+    const now = Date.now();
+    let cleared = 0;
+    for (const st of this.usageState.values()) {
+      if (keyId !== null && st.key_id !== keyId) continue;
+      if (modelId !== null && st.model_id !== modelId) continue;
+      if (st.cooldown_until > now || st.minute_count >= 999999 || st.day_count >= 999999) {
+        st.cooldown_until = 0;
+        if (st.minute_count >= 999999) st.minute_count = 0;
+        if (st.day_count >= 999999) st.day_count = 0;
+        this._persistUsageState(st);
+        cleared++;
+      }
+    }
+    return { ok: true, cleared };
   }
 
   async getStats({ sinceMs = 24 * 3600 * 1000 } = {}) {
