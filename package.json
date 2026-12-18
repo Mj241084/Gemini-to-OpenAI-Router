@@ -11,7 +11,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "tail": "wrangler tail",
-    "test": "node --test tests/telegramUi.test.mjs && node tests/testRouterCache.js && node tests/testAnthropicTranslate.js && node tests/testGoogleNative.js && node tests/testNativeTranslate.js",
+    "test": "node --test tests/telegramUi.test.mjs && node --test tests/richUi.test.mjs && node tests/testRouterCache.js && node tests/testAnthropicTranslate.js && node tests/testGoogleNative.js && node tests/testNativeTranslate.js",
     "secret:proxy": "wrangler secret put PROXY_TOKEN",
     "secret:admin": "wrangler secret put ADMIN_TOKEN"
   },
