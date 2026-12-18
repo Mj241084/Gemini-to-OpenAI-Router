@@ -2,6 +2,7 @@
   "name": "gemini-hermes-router",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
   "description": "Cloudflare Worker: OpenAI-compatible router/load-balancer in front of Google AI Studio (Gemini) for use as a custom endpoint in Hermes Agent.",
   "imports": {
     "cloudflare:workers": "./tests/mockCloudflareWorkers.js"
@@ -10,6 +11,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "tail": "wrangler tail",
+    "test": "node --test tests/telegramUi.test.mjs && node tests/testRouterCache.js && node tests/testAnthropicTranslate.js && node tests/testGoogleNative.js && node tests/testNativeTranslate.js",
     "secret:proxy": "wrangler secret put PROXY_TOKEN",
     "secret:admin": "wrangler secret put ADMIN_TOKEN"
   },
