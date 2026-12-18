@@ -60,7 +60,7 @@ function notify(ctx, env, stub, spec, dedupeKey, dedupeMs = 60_000) {
     (async () => {
       try {
         if (dedupeKey && !(await stub.tgAlertGate(dedupeKey, dedupeMs))) return;
-        await sendOwnerAlert(env, spec);
+        await sendOwnerAlert(env, spec, stub);
       } catch {}
     })()
   );
@@ -89,7 +89,8 @@ function reportFail(ctx, env, stub, args) {
                 ],
                 [["📊 وضعیت", "st"]],
               ],
-            })
+            }),
+            stub
           );
         }
       } catch {}
