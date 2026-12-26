@@ -2,6 +2,11 @@
 name = "gemini-hermes-router"
 main = "src/index.js"
 compatibility_date = "2026-08-01"
+workers_dev = true
+
+[[routes]]
+pattern = "router.teknovia.ir"
+custom_domain = true
 
 # ---------------------------------------------------------------------------
 # Durable Object binding
